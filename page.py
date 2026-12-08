@@ -1,53 +1,55 @@
-"""豊洲市場の日報CSVから「今日の買い時の野菜5つ」のページ(index.html)を作る。"""
-import csv
+"""大阪府中央卸売市場の日報(青果のExcel)から「買い時の野菜5つ」のページ(index.html)を作る。"""
 import datetime
 import html
 import io
-import os
+import re
 import statistics
 import sys
 import time
 import urllib.error
 import urllib.request
-from collections import defaultdict
+import xml.etree.ElementTree as ET
+import zipfile
 
-BASE = "https://www.shijou-nippo.metro.tokyo.lg.jp/SN"
-MARKET = "豊洲"
+SITE = "https://osakafu-ichiba.jp"
+NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 DAYS = 11  # 最新の1日 + くらべる10開市日
 JST = datetime.timezone(datetime.timedelta(hours=9))
 
 
-def fetch(base, day):
-    """その日のCSVの文字列を返す。休みの日などで無ければ None。取った分は cache に残す。"""
-    path = os.path.join("cache", f"{day:%Y%m%d}.csv")
-    if os.path.exists(path):
-        with open(path, "rb") as f:
-            data = f.read()
-    else:
-        url = f"{base}/{day:%Y%m}/{day:%Y%m%d}/Sei/Sei_K1.csv"
-        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-        time.sleep(1)  # 相手のサーバーに負担をかけない
-        try:
-            data = urllib.request.urlopen(req, timeout=30).read()
-        except urllib.error.HTTPError as e:
-            if e.code == 404:
-                return None
-            raise
-        except urllib.error.URLError as e:
-            if isinstance(e.reason, FileNotFoundError):  # 手元テスト用
-                return None
-            raise
+def get(url):
+    """URLの中身を返す。無いページは None。"""
+    time.sleep(1)  # 相手のサーバーに負担をかけない
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
     try:
-        text = data.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        text = data.decode("cp932", "replace")
-    if "品名" not in text:
-        return None
-    if not os.path.exists(path):
-        os.makedirs("cache", exist_ok=True)
-        with open(path, "wb") as f:
-            f.write(data)
-    return text
+        return urllib.request.urlopen(req, timeout=60).read()
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise
+
+
+def read_cells(data):
+    """Excelの1枚目を、行ごとの {列: 文字} にする。"""
+    book = zipfile.ZipFile(io.BytesIO(data))
+    shared = []
+    if "xl/sharedStrings.xml" in book.namelist():
+        for si in ET.fromstring(book.read("xl/sharedStrings.xml")).findall(NS + "si"):
+            parts = si.findall(NS + "t") + si.findall(f"{NS}r/{NS}t")  # ふりがなは除く
+            shared.append("".join(t.text or "" for t in parts))
+    sheet = sorted(n for n in book.namelist() if n.startswith("xl/worksheets/sheet"))[0]
+    for row in ET.fromstring(book.read(sheet)).iter(NS + "row"):
+        cells = {}
+        for c in row.findall(NS + "c"):
+            v = c.find(NS + "v")
+            if c.get("t") == "inlineStr":
+                value = "".join(t.text or "" for t in c.iter(NS + "t"))
+            elif v is None or v.text is None:
+                continue
+            else:
+                value = shared[int(v.text)] if c.get("t") == "s" else v.text
+            cells[c.get("r").rstrip("0123456789")] = value.strip()
+        yield cells
 
 
 def number(text):
@@ -57,112 +59,81 @@ def number(text):
         return None
 
 
-def parse(text):
-    """野菜の行を (品名, 販売方法, 品種, 産地, 単位, 値段) にして返す。
-
-    日報は、同じ品名・販売方法が続く行では欄が空になるので、直前の値を引き継ぐ。
-    """
-    in_vegetables = False
-    name = method = ""
-    for cells in csv.reader(io.StringIO(text)):
-        if not cells:
+def parse(data):
+    """青果の日報なら (日付, {(品名, 単位): (中値, 産地)}) を返す。ほかのExcelは None。"""
+    rows = list(read_cells(data))
+    head = " ".join(v for row in rows[:3] for v in row.values())
+    date = re.search(r"令和(\d+)年(\d+)月(\d+)日", head)
+    if "市場日報" not in head or not date:
+        return None
+    items, in_vegetables = {}, False
+    for row in rows:
+        name = row.get("A", "")
+        if name.startswith("〔"):
+            in_vegetables = name == "〔野菜〕"
             continue
-        if "単位：キロ" in cells[0]:
-            in_vegetables = cells[0].startswith("野菜")
-            name = method = ""
+        if not in_vegetables or not name:
             continue
-        if not in_vegetables or len(cells) < 10 or cells[0] == "品名":
-            continue
-        if cells[0]:
-            name, method = cells[0], ""
-        if cells[2]:
-            method = cells[2]
-        high, mid, low = (number(c) for c in cells[7:10])
+        high, mid, low = (number(row.get(col, "")) for col in "EGI")
         if mid is None and high is not None and low is not None:
-            mid = (high + low) / 2  # 中値が空なら高値と安値の真ん中
+            mid = (high + low) / 2
         if mid:
-            yield name, method, cells[4], cells[5], cells[6], mid
+            origin = "・".join(w for w in row.get("K", "").split() if w != "他")
+            items[(name, row.get("D", ""))] = (mid, origin)
+    if not items:
+        return None  # 水産の日報など
+    year, month, day = (int(x) for x in date.groups())
+    return datetime.date(2018 + year, month, day), items
 
 
-def diagnose():
-    """日報に届かないとき、どのデータ元なら届くかを調べて表示する。"""
-    urls = [
-        "https://www.shijou-nippo.metro.tokyo.lg.jp/",
-        "https://www.opendata.metro.tokyo.lg.jp/shijyou/2026/result_price_fresh.csv",
-        "https://www.maff.go.jp/j/tokei/syohi/oroshi_kakaku/",
-        "https://www.seisen.maff.go.jp/seisen/bs04b040md001/BS04B040UC020SC998-Evt001.do",
-        "https://www.shijou.city.osaka.jp/sikyo/nippou/syurui.html",
-        "https://www.osakafu-ichiba.jp/statistics/",
-    ]
-    print("===== 接続テスト =====")
-    for url in urls:
-        start = time.time()
-        try:
-            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-            res = urllib.request.urlopen(req, timeout=60)
-            result = f"届いた {res.status}"
-        except Exception as e:
-            result = f"失敗 {e}"
-        print(f"{result} ({time.time() - start:.0f}秒) {url}", flush=True)
+def collect():
+    """新しい月のページから順に、青果の日報を DAYS 日分集める。"""
+    top = get(f"{SITE}/statistics/").decode("utf-8", "replace")
+    keys = [int(k) for k in re.findall(r"index\.cgi\?key=(\d+)", top)]
+    if not keys:
+        sys.exit("統計ページに月のリンクが見つかりません")
+    reports = {}
+    for key in range(max(keys), max(max(keys) - 30, 0), -1):
+        page = get(f"{SITE}/statistics/index.cgi?key={key}")
+        if page is None:
+            continue
+        names = set(re.findall(rf"products_{key:06d}_\d+\.xlsx", page.decode("utf-8", "replace")))
+        for name in sorted(names, key=lambda n: int(n.split("_")[-1].split(".")[0]), reverse=True):
+            data = get(f"{SITE}/CMS/data/img/{name}")
+            found = parse(data) if data else None
+            if found:
+                reports[found[0]] = found[1]
+                print("読んだ:", found[0], len(found[1]), "品目", flush=True)
+            if len(reports) >= DAYS:
+                return reports
+    return reports
 
 
 def main():
-    base = sys.argv[1] if len(sys.argv) > 1 else BASE
-    today = datetime.datetime.now(JST).date()
+    reports = collect()
+    if len(reports) < 4:
+        sys.exit(f"日報が足りません({len(reports)}日分)")
+    days = sorted(reports)[-DAYS:]
+    latest, past = days[-1], days[:-1]
 
-    reports = {}
-    for back in range(40):
-        day = today - datetime.timedelta(days=back)
-        try:
-            text = fetch(base, day)
-        except (urllib.error.URLError, TimeoutError) as e:
-            print("日報に接続できません:", e, flush=True)
-            diagnose()
-            sys.exit(1)
-        if text:
-            reports[day] = list(parse(text))
-            print("読んだ:", day, len(reports[day]), "行")
-        if len(reports) == DAYS:
-            break
-    if not reports:
-        sys.exit("日報が1日分も取れませんでした")
-
-    latest = max(reports)
-    past = [d for d in reports if d != latest]
-
-    # 同じ「品名・品種・産地・単位」の相対(あいたい)の値段どうしで比べる
-    history = defaultdict(dict)
-    for day, rows in reports.items():
-        for name, method, kind, origin, unit, price in rows:
-            if method == "相対":
-                history[(name, kind, origin, unit)][day] = price
-
-    items = defaultdict(list)
-    for (name, kind, origin, unit), by_date in history.items():
-        before = [by_date[d] for d in past if d in by_date]
-        if name.startswith("その他") or name == "小計" or latest not in by_date or len(before) < 3:
-            continue
-        now = by_date[latest]
-        items[name].append((now / statistics.mean(before), now, origin, unit))
-
+    # 同じ品名で、同じ単位の値段どうしを比べる
     ranking = []
-    for name, found in items.items():
-        ratio = statistics.median(f[0] for f in found)
-        if ratio < 1:
-            # 表示する例は、割合が真ん中に一番近いもの(極端な値を見せない)
-            sample = min(found, key=lambda f: abs(f[0] - ratio))
-            ranking.append((ratio, name, sample[1], sample[2], sample[3]))
+    for key, (now, origin) in reports[latest].items():
+        before = [reports[d][key][0] for d in past if key in reports[d]]
+        if len(before) >= 3 and now < statistics.mean(before):
+            ranking.append((now / statistics.mean(before), key[0], now, origin, key[1]))
     ranking.sort()
 
+    today = datetime.datetime.now(JST).date()
     days_old = (today - latest).days
     print("データの最新日:", latest, f"({days_old}日前)")
 
     lines = []
     for ratio, name, now, origin, unit in ranking[:5]:
         drop = round((1 - ratio) * 100)
-        print(f"  {name}: 直前の平均より {drop}% 安い({origin}産 {unit}kgで {now:,.0f}円)")
+        print(f"  {name}: 直前の平均より {drop}% 安い({origin}産 {unit}で {now:,.0f}円)")
         lines.append(f"<li><b>{html.escape(name)}</b> {drop}%安い<br>"
-                     f"<small>{html.escape(origin)}産 {html.escape(unit)}kgで{now:,.0f}円</small></li>")
+                     f"<small>{html.escape(origin)}産 {html.escape(unit)}で{now:,.0f}円</small></li>")
 
     old = f"<p><b>注意: データが{days_old}日前のものです。</b></p>" if days_old > 7 else ""
     page = f"""<!doctype html>
@@ -171,9 +142,9 @@ def main():
 <title>今日の買い時の野菜</title>
 <style>body{{font-family:sans-serif;max-width:32em;margin:auto;padding:1em}}li{{margin:1em 0;font-size:1.3em}}</style>
 <h1>買い時の野菜 ベスト5</h1>
-<p>{latest} の{MARKET}市場の卸売価格(店の値段ではありません)</p>
+<p>{latest} の大阪府中央卸売市場の卸売価格(店の値段ではありません)</p>
 {old}<ol>{"".join(lines)}</ol>
-<p><small>出典: 東京都中央卸売市場日報を加工して作成</small></p>
+<p><small>出典: 大阪府中央卸売市場日報(大阪府中央卸売市場管理センター)を加工して作成</small></p>
 </html>"""
     with open("index.html", "w", encoding="utf-8") as f:
         f.write(page)
