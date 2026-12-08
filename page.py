@@ -4,6 +4,7 @@ import html
 import io
 import re
 import statistics
+import subprocess
 import sys
 import time
 import urllib.error
@@ -29,8 +30,32 @@ def get(url):
         raise
 
 
+def read_xls(data):
+    """古い形式(.xls)の1枚目を、行ごとの {列: 文字} にする。"""
+    try:
+        import xlrd
+    except ImportError:  # 無ければその場で入れる
+        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "xlrd==2.0.2"], check=True)
+        import xlrd
+    book = xlrd.open_workbook(file_contents=data)
+    sheet = book.sheet_by_index(0)
+    for r in range(sheet.nrows):
+        cells = {}
+        for c, cell in enumerate(sheet.row(r)[:26]):
+            value = cell.value
+            if cell.ctype == xlrd.XL_CELL_DATE:
+                d = xlrd.xldate_as_datetime(value, book.datemode)
+                value = f"令和{d.year - 2018}年{d.month}月{d.day}日"
+            if str(value).strip():
+                cells[chr(ord("A") + c)] = str(value).strip()
+        yield cells
+
+
 def read_cells(data):
     """Excelの1枚目を、行ごとの {列: 文字} にする。"""
+    if not data.startswith(b"PK"):
+        yield from read_xls(data)
+        return
     book = zipfile.ZipFile(io.BytesIO(data))
     shared = []
     if "xl/sharedStrings.xml" in book.namelist():
@@ -97,7 +122,7 @@ def collect():
         page = get(f"{SITE}/statistics/index.cgi?key={key}")
         if page is None:
             continue
-        names = set(re.findall(rf"products_{key:06d}_\d+\.xlsx", page.decode("utf-8", "replace")))
+        names = set(re.findall(rf"products_{key:06d}_\d+\.xlsx?", page.decode("utf-8", "replace")))
         for name in sorted(names, key=lambda n: int(n.split("_")[-1].split(".")[0]), reverse=True):
             data = get(f"{SITE}/CMS/data/img/{name}")
             found = parse(data) if data else None
@@ -120,7 +145,7 @@ def main():
     ranking = []
     for key, (now, origin) in reports[latest].items():
         before = [reports[d][key][0] for d in past if key in reports[d]]
-        if len(before) >= 3 and now < statistics.mean(before):
+        if len(before) >= 3 and now <= statistics.mean(before) * 0.99:  # 1%以上安いものだけ
             ranking.append((now / statistics.mean(before), key[0], now, origin, key[1]))
     ranking.sort()
 
