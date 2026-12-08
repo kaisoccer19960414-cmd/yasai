@@ -2,6 +2,7 @@ name: daily
 on:
   schedule:
     - cron: "43 23 * * *"   # 日本時間の毎朝8:43
+    - cron: "43 9 * * *"    # 日本時間の毎夕18:43
   workflow_dispatch:
 permissions:
   contents: write
