@@ -1,0 +1,30 @@
+name: daily
+on:
+  schedule:
+    - cron: "43 23 * * *"   # 日本時間の毎朝8:43
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+      - name: ページを作る
+        run: |
+          set -o pipefail
+          python page.py | tee out.txt
+      - name: 結果を表示する
+        run: |
+          { echo '```'; cat out.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: index.html を保存する
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add index.html
+          git diff --cached --quiet || git commit -m "update index.html"
+          git push
