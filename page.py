@@ -84,6 +84,28 @@ def parse(text):
             yield name, method, cells[4], cells[5], cells[6], mid
 
 
+def diagnose():
+    """日報に届かないとき、どのデータ元なら届くかを調べて表示する。"""
+    urls = [
+        "https://www.shijou-nippo.metro.tokyo.lg.jp/",
+        "https://www.opendata.metro.tokyo.lg.jp/shijyou/2026/result_price_fresh.csv",
+        "https://www.maff.go.jp/j/tokei/syohi/oroshi_kakaku/",
+        "https://www.seisen.maff.go.jp/seisen/bs04b040md001/BS04B040UC020SC998-Evt001.do",
+        "https://www.shijou.city.osaka.jp/sikyo/nippou/syurui.html",
+        "https://www.osakafu-ichiba.jp/statistics/",
+    ]
+    print("===== 接続テスト =====")
+    for url in urls:
+        start = time.time()
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            res = urllib.request.urlopen(req, timeout=60)
+            result = f"届いた {res.status}"
+        except Exception as e:
+            result = f"失敗 {e}"
+        print(f"{result} ({time.time() - start:.0f}秒) {url}", flush=True)
+
+
 def main():
     base = sys.argv[1] if len(sys.argv) > 1 else BASE
     today = datetime.datetime.now(JST).date()
@@ -91,7 +113,12 @@ def main():
     reports = {}
     for back in range(40):
         day = today - datetime.timedelta(days=back)
-        text = fetch(base, day)
+        try:
+            text = fetch(base, day)
+        except (urllib.error.URLError, TimeoutError) as e:
+            print("日報に接続できません:", e, flush=True)
+            diagnose()
+            sys.exit(1)
         if text:
             reports[day] = list(parse(text))
             print("読んだ:", day, len(reports[day]), "行")
